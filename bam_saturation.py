@@ -28,7 +28,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 VERSION_BANNER = f"calcSat {__version__}"
 
 
@@ -87,7 +87,9 @@ def arguments(argv=None):
     parser.add_argument("-V", "--version", action="version", version=VERSION_BANNER,
                         help="Show the calcSat version and exit.")
     parser.add_argument("input", type=Path, help="BAM file or a two-column frequency table for --mode hist.")
-    parser.add_argument("-o", "--out", type=Path, help="Output prefix (default: input path with a .saturation suffix).")
+    parser.add_argument("-o", "--out", type=Path,
+                        help="Output prefix (default: input path with a .saturation suffix). "
+                             "Overwrite matching results without prompting. Hist mode can reuse the input prefix.")
     parser.add_argument("-t", "--threads", type=int, default=1, metavar="N",
                         help="Use N threads for BAM decompression, then up to N processes for bucket "
                              "counting (default: 1). No BAM index is needed. Ignored in hist mode.")
@@ -107,8 +109,8 @@ def arguments(argv=None):
                         help="Bases sequenced per read or pair. Use 300 for paired 150 bp reads.")
     parser.add_argument("--target", type=parse_targets, default=[0.8],
                         help="Target saturation (default: 0.8). Accepts lists such as 70%%,80%%,90%%.")
-    parser.add_argument("--max-fold", type=float, default=5,
-                        help="Maximum total sequencing volume relative to the current volume (default: 5).")
+    parser.add_argument("--max-fold", type=float, default=100.0,
+                        help="Maximum total sequencing volume relative to the current volume (default: %(default)g).")
     parser.add_argument("--model", choices=["mixture", "preseq"], default="mixture",
                         help="Use the built-in Poisson mixture (default) or external preseq lc_extrap.")
     parser.add_argument("--preseq-terms", type=int, help="Maximum number of terms for preseq (-x).")
@@ -780,7 +782,7 @@ def preseq_model(sample, hist_path, max_fold, terms=None):
     command.append(str(hist_path.resolve()))
     run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     if run.returncode:
-        raise ValueError(f"preseq extrapolation failed. The histogram was saved. {run.stderr.strip()} "
+        raise ValueError(f"preseq extrapolation failed. {run.stderr.strip()} "
                          "Try --model mixture.")
     x, y = [1.0], [0.0]
     for line in run.stdout.splitlines():
@@ -1239,11 +1241,36 @@ grid-template-columns:repeat(auto-fit,minmax(min(410px,100%),1fr))}summary{curso
 
 def run(args):
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    paths = {suffix: Path(f"{args.out}.{suffix}") for suffix in
-             ("summary.tsv", "curve.tsv", "html", "hist.tsv", "depth.tsv")}
+    suffixes = ("summary.tsv", "curve.tsv", "html", "hist.tsv", "depth.tsv")
+    outputs = {suffix: Path(f"{args.out}.{suffix}") for suffix in suffixes}
+    if args.mode == "hist" and outputs["hist.tsv"].resolve() == args.input.resolve():
+        # Reuse the original histogram, including any comments and formatting.
+        del outputs["hist.tsv"]
     inputs = {p.resolve() for p in (args.input, args.bed) if p}
-    if any(p.resolve() in inputs for p in paths.values()):
+    if any(p.resolve() in inputs for p in outputs.values()):
         raise ValueError("An output path matches an input file. Choose a different prefix with -o.")
+
+    # Stage files beside the destination so each replacement is atomic.
+    with tempfile.TemporaryDirectory(dir=str(args.out.parent), prefix=".calcSat-") as tmp:
+        staged = {suffix: Path(tmp) / suffix for suffix in suffixes}
+        try:
+            results = analyze(args, staged)
+        except ValueError:
+            # Keep a new histogram for retrying a failed preseq fit without replacing prior results.
+            hist = outputs.get("hist.tsv")
+            if args.model == "preseq" and hist and not hist.exists() and staged["hist.tsv"].is_file():
+                staged["hist.tsv"].replace(hist)
+            raise
+        for suffix, path in outputs.items():
+            if staged[suffix].is_file():
+                staged[suffix].replace(path)
+                if suffix == "depth.tsv":
+                    print(f"Depth table  {path}")
+    print(f"Report  {outputs['html']}")
+    return results
+
+
+def analyze(args, paths):
     stats, notes = Counter(), []
     s = load_sample(args, stats, notes)
     depths = depth_results(args, s, notes)
@@ -1303,9 +1330,6 @@ def run(args):
     write_table(paths["curve.tsv"], curve)
     paths["html"].write_text(report(args, s, results, curve, unit, notes, stats, depths), encoding="utf-8")
     terminal(s, results, curve, unit, notes, depths)
-    if depths:
-        print(f"Depth table  {paths['depth.tsv']}")
-    print(f"Report  {paths['html']}")
     return results
 
 
