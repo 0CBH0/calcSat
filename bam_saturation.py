@@ -29,7 +29,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.9"
+__version__ = "1.1.0"
 VERSION_BANNER = f"calcSat {__version__}"
 AUTO_FOLD_STEP = 5
 VOLUME_FOLDS = (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)
@@ -1298,7 +1298,7 @@ td{border-bottom:1px solid #e0e8ea}
 td:first-child,th:first-child{text-align:left}tr:hover{background:#f0f6ff}
 .scroll:not(.plan) td:nth-child(3),.plan td:nth-child(4){font-weight:650}
 details th:first-child{min-width:min(40vw,14rem)}details td{white-space:normal;overflow-wrap:anywhere}
-details tbody tr:last-child td:last-child{font:13px/1.6 Consolas,monospace;text-align:left;white-space:pre-wrap}
+details tbody tr:last-child td:last-child{font:13px/1.6 Consolas,monospace;white-space:pre-wrap}
 .scroll{overflow:auto}figure{margin:0;background:white;padding:16px}svg{width:100%}
 text{font:12px system-ui;fill:#496473}circle:hover{fill:#d0862e}.charts{display:grid;gap:12px;
 grid-template-columns:repeat(auto-fit,minmax(min(410px,100%),1fr))}summary{cursor:pointer}
