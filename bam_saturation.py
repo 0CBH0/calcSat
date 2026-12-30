@@ -29,8 +29,9 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 VERSION_BANNER = f"calcSat {__version__}"
+AUTO_FOLD_STEP = 5
 VOLUME_FOLDS = (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)
 
 
@@ -130,8 +131,10 @@ def arguments(argv=None):
                         help="Original read or read-pair count before filtering the BAM.")
     parser.add_argument("--target", type=parse_targets, default=[0.8],
                         help="Target saturation (default: 0.8). Accepts lists such as 70%%,80%%,90%%.")
-    parser.add_argument("--max-fold", type=float, default=100.0,
-                        help="Maximum total sequencing volume relative to the current volume (default: %(default)g).")
+    parser.add_argument("--max-fold", type=float, default=0,
+                        help="Use 0 (default) to round the largest required sequencing volume up to the "
+                             f"next strictly higher multiple of {AUTO_FOLD_STEP}x. For a fixed limit, use a "
+                             "value greater than 1 and at most 100.")
     parser.add_argument("--model", choices=["mixture", "preseq"], default="mixture",
                         help="Use the built-in Poisson mixture (default) or external preseq lc_extrap.")
     parser.add_argument("--preseq-terms", type=int, help="Maximum number of terms for preseq (-x).")
@@ -167,8 +170,8 @@ def arguments(argv=None):
         parser.error("Depth options require a BAM file with coordinates. Remove --no-depth or --mode hist.")
     if args.mt_rescue and args.mode != "fragment":
         parser.error("--mt-rescue requires --mode fragment and cannot be combined with tag-based deduplication.")
-    if not 1 < args.max_fold <= 100:
-        parser.error("--max-fold must be greater than 1 and at most 100.")
+    if args.max_fold != 0 and not 1 < args.max_fold <= 100:
+        parser.error("--max-fold must be 0 (automatic) or greater than 1 and at most 100.")
     if args.threads < 1:
         parser.error("--threads must be a positive integer.")
     if not 0 <= args.buckets <= 256 or not 0 <= args.min_mapq <= 255:
@@ -808,7 +811,8 @@ def mixture_model(sample, stats, notes):
 def preseq_model(sample, hist_path, max_fold, terms=None):
     """Use preseq's point estimate beyond the observed depth, preserving the observed start."""
     n = sample.eligible
-    step = max(1, n // 100)
+    # Keep long automatic forecasts bounded in size without changing the fixed-limit grid.
+    step = max(1, n // 100, math.ceil(n * max_fold / 20000))
     limit = math.ceil(n * max_fold) + 2 * step
     command = ["preseq", "lc_extrap", "-H", "-Q", "-s", str(step), "-e", str(limit)]
     if terms is not None:
@@ -869,6 +873,12 @@ def mt_scenario(hist, fraction):
     return bins
 
 
+def automatic_fold(raw, rows):
+    """Round up strictly, using integer counts so an exact 5x target gets a 10x range."""
+    required = max((r["total_raw"] or raw for r in rows), default=raw)
+    return (required // (AUTO_FOLD_STEP * raw) + 1) * AUTO_FOLD_STEP
+
+
 def target_volume(raw, limit, target, current, predict):
     """Find the first integer sequencing volume meeting a saturation or depth target."""
     if target is None:
@@ -879,9 +889,15 @@ def target_volume(raw, limit, target, current, predict):
         return "already_reached", raw
     if predict is None:
         return "insufficient_data", None
-    if predict(limit) < target:
-        return "beyond_limit", None
-    lo, hi = raw, limit
+    lo, hi = raw, limit or AUTO_FOLD_STEP * raw
+    value = predict(hi)
+    while value < target:
+        if limit:
+            return "beyond_limit", None
+        lo, hi = hi, 2 * hi
+        previous, value = value, predict(hi)
+        if value <= previous:
+            return "beyond_limit", None
     while hi - lo > 1:
         mid = (lo + hi) // 2
         if predict(mid) >= target:
@@ -919,7 +935,14 @@ def depth_estimate(args, sample, target, goal, rescue, notes):
         return (adjusted + gain(raw / sample.raw)) / length
 
     limit = math.floor(sample.raw * args.max_fold)
-    status, total = target_volume(sample.raw, limit, goal, current if bp else None, predict if gain else None)
+    if not limit and gain and goal and current < goal and goal >= predict(math.inf):
+        # The mixture approaches a finite depth even with unlimited sequencing.
+        status, total = "beyond_limit", None
+    else:
+        status, total = target_volume(sample.raw, limit, goal, current if bp else None, predict if gain else None)
+    if not limit and status == "beyond_limit":
+        notes.append(f"The model for {name} cannot reach the requested depth. "
+                     "This target was excluded from automatic range selection.")
     extra = total - sample.raw if total is not None else None
     if goal and 0 < target.molecules < 100 and not rescue:
         notes.append(f"Only {target.molecules:,} distinct molecules were found for {name}. "
@@ -928,17 +951,18 @@ def depth_estimate(args, sample, target, goal, rescue, notes):
         notes.append(f"The target for {name} requires more than three times the current sequencing volume. "
                      "Consider sequencing in stages and reassessing after each stage.")
     coord = target.coord_bases if sample.depth.umi_mt_ids and target.group == "mt" else None
-    return dict(group=target.group, scope=target.scope, references=sample.depth.describe(target),
-                intervals=sum(map(len, target.regions.values())), mode=args.mode, max_fold=args.max_fold,
-                region_bp=length, molecules=target.molecules, template_bp=bp, dedup_bp=unique,
-                strict_depth=unique / length, coord_depth=coord / length if coord is not None else None,
-                umi_recovered_fraction=ratio(unique - coord, bp - coord) if coord is not None else None,
-                rescue_fraction=rescue, added_depth=added / length, effective_depth=current,
-                local_saturation=1 - adjusted / bp if bp else None,
-                target_depth=goal, status=status, raw_now=sample.raw, total_raw=total, extra_raw=extra,
-                depth_at_double=predict(2 * sample.raw) if args.max_fold >= 2 else None,
-                expected_depth=predict(total) if total else None, depth_at_limit=predict(limit) if gain else None,
-                half_depth_gain_relative_error=diagnostics.get("half_depth_gain_relative_error"))
+    row = dict(group=target.group, scope=target.scope, references=sample.depth.describe(target),
+               intervals=sum(map(len, target.regions.values())), mode=args.mode, max_fold=args.max_fold,
+               region_bp=length, molecules=target.molecules, template_bp=bp, dedup_bp=unique,
+               strict_depth=unique / length, coord_depth=coord / length if coord is not None else None,
+               umi_recovered_fraction=ratio(unique - coord, bp - coord) if coord is not None else None,
+               rescue_fraction=rescue, added_depth=added / length, effective_depth=current,
+               local_saturation=1 - adjusted / bp if bp else None,
+               target_depth=goal, status=status, raw_now=sample.raw, total_raw=total, extra_raw=extra,
+               depth_at_double=predict(2 * sample.raw) if not limit or args.max_fold >= 2 else None,
+               expected_depth=predict(total) if total else None, depth_at_limit=None,
+               half_depth_gain_relative_error=diagnostics.get("half_depth_gain_relative_error"))
+    return row, predict if gain else None
 
 
 def depth_label(group, scope, rescue):
@@ -948,11 +972,11 @@ def depth_label(group, scope, rescue):
 
 def depth_results(args, sample, notes):
     if sample.depth is None:
-        return []
+        return [], []
     if args.mode == "scrna":
         notes.append("In RNA libraries, depth measures transcript coverage of the reference. "
                      "It cannot be used to infer genomic DNA depth.")
-    rows = []
+    rows, predictors = [], []
     for group, goal in [("autosome", args.autosome_depth), ("mt", args.mt_depth)]:
         scopes = sample.depth.bins.get(group)
         if not scopes:
@@ -964,7 +988,9 @@ def depth_results(args, sample, notes):
         for scope in scopes:
             target = goal if scope is scopes[-1] else None
             for fraction in [0.0] + (args.mt_rescue if group == "mt" else []):
-                rows.append(depth_estimate(args, sample, scope, target, fraction, notes))
+                row, predict = depth_estimate(args, sample, scope, target, fraction, notes)
+                rows.append(row)
+                predictors.append(predict)
     if args.mt_rescue:
         notes.append("Mitochondrial rescue scenarios show sensitivity to the assumed fraction of removed "
                      "coverage that came from independent molecules. The user supplies this fraction.")
@@ -974,7 +1000,7 @@ def depth_results(args, sample, notes):
             if row["group"] == "mt" and row["target_depth"]:
                 amounts = auto["extra_raw"], row["extra_raw"]
                 row["both_extra_raw"] = max(amounts) if None not in amounts else None
-    return rows
+    return rows, predictors
 
 
 def ratio(numerator, denominator):
@@ -1005,15 +1031,15 @@ class Forecast:
                     extra_eligible=eligible - s.eligible, new_distinct=gained,
                     avg_raw_per_new=ratio(extra, gained), marginal_raw_per_new=marginal)
 
+    def saturation_at(self, raw):
+        s = self.sample
+        fold = raw / s.raw
+        return 1 - (s.distinct + self.gain(fold)) / (fold * s.eligible)
+
     def solve(self, target):
         """Only compute marginal yield once the target volume is known."""
         s = self.sample
-
-        def predict(raw):
-            fold = raw / s.raw
-            return 1 - (s.distinct + self.gain(fold)) / (fold * s.eligible)
-
-        status, total = target_volume(s.raw, self.limit, target, s.saturation, predict if self.gain else None)
+        status, total = target_volume(s.raw, self.limit, target, s.saturation, self.saturation_at if self.gain else None)
         return status, self.point(total) if total is not None else {}
 
     def curve(self, targets):
@@ -1030,7 +1056,8 @@ class Forecast:
         rows.append(dict(source="observed", **self.point(s.raw)))
         if self.gain is None:
             return rows
-        depths = {s.raw + round((self.limit - s.raw) * i / 100) for i in range(1, 101)}
+        depths = {s.raw + round((self.limit - s.raw) * i / 100) for i in range(1, 100)}
+        depths.add(self.limit)
         depths.update(round(s.raw * x) for x in VOLUME_FOLDS)
         depths.update(p["total_raw"] for p in targets if p.get("total_raw"))
         for raw in sorted(depths):
@@ -1343,6 +1370,33 @@ def saturation_results(args, forecast, unit, stats, depths):
     return results
 
 
+def library_forecast(args, sample, hist_path, depths, stats, notes):
+    limit = math.floor(sample.raw * args.max_fold)
+    if not 0 < sample.singletons < sample.eligible:
+        return Forecast(sample, None, limit)
+    if args.model == "mixture":
+        return Forecast(sample, mixture_model(sample, stats, notes), limit)
+
+    # preseq needs a finite endpoint up front. Ensure the curve extends past the
+    # target, including when it is reached exactly at a multiple of five.
+    fold = args.max_fold or automatic_fold(sample.raw, depths)
+    target = max(args.target)
+    previous = None
+    while True:
+        gain = preseq_model(sample, hist_path, fold, args.preseq_terms)
+        forecast = Forecast(sample, gain, math.floor(sample.raw * fold))
+        if args.max_fold:
+            return forecast
+        saturation = forecast.saturation_at(forecast.limit - 1)
+        if saturation >= target:
+            return forecast
+        if previous is not None and saturation <= previous:
+            notes.append("The preseq saturation curve stopped increasing before the highest target was reached.")
+            return forecast
+        previous = saturation
+        fold *= 2
+
+
 def analyze(args, paths):
     stats, notes = Counter(), []
     s = load_sample(args, stats, notes)
@@ -1351,23 +1405,29 @@ def analyze(args, paths):
     else:
         unit = "read pairs" if stats["read1"] or stats["read2"] else "reads"
 
-    depths = depth_results(args, s, notes)
-    if depths:
-        for row in depths:
-            row.update(input=args.input.name, unit=unit, depth_model="mixture")
-        write_table(paths["depth.tsv"], depths)
+    depths, predictors = depth_results(args, s, notes)
     with paths["hist.tsv"].open("w", encoding="utf-8") as stream:
         for k, count in sorted(s.hist.items()):
             stream.write(f"{k}\t{count}\n")
 
-    gain = None
-    if 0 < s.singletons < s.eligible:
-        if args.model == "preseq":
-            gain = preseq_model(s, paths["hist.tsv"], args.max_fold, args.preseq_terms)
-        else:
-            gain = mixture_model(s, stats, notes)
-    forecast = Forecast(s, gain, math.floor(s.raw * args.max_fold))
+    forecast = library_forecast(args, s, paths["hist.tsv"], depths, stats, notes)
     results = saturation_results(args, forecast, unit, stats, depths)
+
+    # Resolve one range for all tables and charts without refitting any depth model.
+    if not args.max_fold:
+        rows = results + depths
+        args = argparse.Namespace(**vars(args))
+        args.max_fold = automatic_fold(s.raw, rows)
+        forecast.limit = s.raw * args.max_fold
+        for row in rows:
+            row["max_fold"] = args.max_fold
+        print(f"Automatic forecast limit  {args.max_fold:g}×")
+    for row, predict in zip(depths, predictors):
+        row.update(input=args.input.name, unit=unit, depth_model="mixture")
+        if predict:
+            row["depth_at_limit"] = predict(forecast.limit)
+    if depths:
+        write_table(paths["depth.tsv"], depths)
     curve = forecast.curve(results)
 
     if unit == "reads or read pairs":
@@ -1384,7 +1444,7 @@ def analyze(args, paths):
         notes.append("At least one target requires more than three times the current sequencing volume. "
                      "Consider sequencing in stages and reassessing after each stage.")
     for result in results:
-        result["saturation_at_limit"] = curve[-1]["saturation"] if gain else None
+        result["saturation_at_limit"] = curve[-1]["saturation"] if forecast.gain else None
 
     write_table(paths["summary.tsv"], results)
     write_table(paths["curve.tsv"], curve)

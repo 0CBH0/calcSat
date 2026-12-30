@@ -34,6 +34,8 @@ Reuse `sample.hist.tsv` to estimate new saturation targets without rereading the
 calcSat sample.hist.tsv --mode hist --target 0.5,0.6,0.7,0.8 -o sample_re
 ```
 
+With `--max-fold 0` (default), the forecast ends at the next multiple of 5 above the largest required volume. A target requiring 17.22× sets the limit to 20×. A target requiring exactly 20× sets it to 25×.
+
 Run `calcSat -h` to see all options.
 
 ## Features
