@@ -19,10 +19,10 @@ Use a BAM file that still contains duplicate reads. By default, `sample.bam` pro
 calcSat sample.bam --mode fragment -t 4 --target 0.8
 
 # Target 100x mean depth for mtDNA
-calcSat sample.bam --mode fragment -t 4 --mt-depth 100 -o sample
+calcSat sample.bam --mode fragment -t 4 --mt-depth 100
 
 # Target 30x mean depth for autosomes
-calcSat sample.bam --mode fragment -t 4 --autosome-depth 30 -o sample
+calcSat sample.bam --mode fragment -t 4 --autosome-depth 30
 ```
 
 ### hist mode (histogram input)
@@ -30,8 +30,8 @@ calcSat sample.bam --mode fragment -t 4 --autosome-depth 30 -o sample
 Reuse `sample.hist.tsv` to estimate new saturation targets without rereading the BAM.
 
 ```bash
-# Compare 60%, 70% and 80% library saturation
-calcSat sample.hist.tsv --mode hist --target 0.6,0.7,0.8 -o sample
+# Compare 50%, 60%, 70% and 80% library saturation
+calcSat sample.hist.tsv --mode hist --target 0.5,0.6,0.7,0.8 -o sample_re
 ```
 
 Run `calcSat -h` to see all options.

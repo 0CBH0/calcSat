@@ -29,7 +29,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 VERSION_BANNER = f"calcSat {__version__}"
 VOLUME_FOLDS = (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)
 
