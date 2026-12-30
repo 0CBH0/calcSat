@@ -12,11 +12,11 @@ python3 -m pip install --upgrade calcSat
 
 ### fragment mode (BAM input)
 
-Use a BAM file that still contains duplicate reads.
+Use a BAM file that still contains duplicate reads. By default, `sample.bam` produces `sample.html` and `sample.*.tsv` in the same directory. Use `-o` to change the prefix.
 
 ```bash
 # Target 80% library saturation and save sample.hist.tsv
-calcSat sample.bam --mode fragment -t 4 --target 0.8 -o sample
+calcSat sample.bam --mode fragment -t 4 --target 0.8
 
 # Target 100x mean depth for mtDNA
 calcSat sample.bam --mode fragment -t 4 --mt-depth 100 -o sample
@@ -43,4 +43,4 @@ Run `calcSat -h` to see all options.
 * Generates HTML and TSV reports showing the expected number of new molecules.
 
 ## Overview
-![Overview of calcSat](https://raw.githubusercontent.com/0CBH0/calcSat/main/images/example.jpg)
+![Overview of calcSat](https://raw.githubusercontent.com/0CBH0/calcSat/main/images/example.png)

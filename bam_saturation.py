@@ -28,8 +28,9 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 VERSION_BANNER = f"calcSat {__version__}"
+VOLUME_FOLDS = (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)
 
 
 class CalcSatParser(argparse.ArgumentParser):
@@ -42,18 +43,27 @@ class CalcSatParser(argparse.ArgumentParser):
         return f"{VERSION_BANNER}\n\n{super().format_help()}"
 
 
-def parse_targets(value):
+def parse_targets(value, *, rescue=False):
+    """Parse ordered, unique fractions. The strict (zero rescue) case is always included separately."""
     result = []
     for part in value.split(","):
         part = part.strip()
         fraction = float(part.rstrip("%"))
         if part.endswith("%") or fraction > 1:
             fraction /= 100
+        if rescue and fraction == 0:
+            continue
         if not 0 < fraction < 1:
+            if rescue:
+                raise argparse.ArgumentTypeError("The rescue fraction must be at least 0 and less than 100%.")
             raise argparse.ArgumentTypeError("Saturation must be between 0 and 100% (e.g. 0.8 or 80%).")
         if fraction not in result:
             result.append(fraction)
     return result
+
+
+def rescue_fractions(text):
+    return parse_targets(text, rescue=True)
 
 
 def positive_depth(text):
@@ -61,20 +71,6 @@ def positive_depth(text):
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError("Mean depth must be positive (e.g. 30 or 30x).")
     return value
-
-
-def rescue_fractions(text):
-    values = []
-    for part in text.split(","):
-        part = part.strip()
-        p = float(part.rstrip("%"))
-        if part.endswith("%") or p > 1:
-            p /= 100
-        if not 0 <= p < 1:
-            raise argparse.ArgumentTypeError("The rescue fraction must be at least 0 and less than 100%.")
-        if p and p not in values:
-            values.append(p)
-    return values
 
 
 def arguments(argv=None):
@@ -88,7 +84,7 @@ def arguments(argv=None):
                         help="Show the calcSat version and exit.")
     parser.add_argument("input", type=Path, help="BAM file or a two-column frequency table for --mode hist.")
     parser.add_argument("-o", "--out", type=Path,
-                        help="Output prefix (default: input path with a .saturation suffix). "
+                        help="Output prefix (default: sample for sample.bam, in the same directory). "
                              "Overwrite matching results without prompting. Hist mode can reuse the input prefix.")
     parser.add_argument("-t", "--threads", type=int, default=1, metavar="N",
                         help="Use N threads for BAM decompression, then up to N processes for bucket "
@@ -134,7 +130,8 @@ def arguments(argv=None):
                             "removed by coordinate deduplication (e.g. 0.05,0.10).")
     depth.add_argument("--no-depth", action="store_true", help="Skip depth estimates and analyze saturation only.")
     args = parser.parse_args(argv)
-    args.out = args.out or args.input.with_suffix(".saturation")
+    if args.out is None:
+        args.out = args.input.with_suffix(".saturation" if args.mode == "hist" else "")
     if not args.input.is_file():
         parser.error(f"Input file not found: {args.input}")
     if args.bed and not args.bed.is_file():
@@ -158,8 +155,8 @@ def arguments(argv=None):
         parser.error("BAM filters cannot be applied to a histogram.")
     if args.tags is not None and args.mode in ("fragment", "hist"):
         parser.error(f"--mode {args.mode} does not use --tags.")
-    default = {"umi": "RX", "scrna": "CB,UB,GX"}.get(args.mode, "")
-    args.tags = (args.tags or default).split(",") if (args.tags or default) else []
+    tags = args.tags or {"umi": "RX", "scrna": "CB,UB,GX"}.get(args.mode)
+    args.tags = tags.split(",") if tags else []
     if args.mode == "tags" and not args.tags:
         parser.error("--mode tags requires --tags.")
     if args.mode == "scrna" and len(args.tags) != 3:
@@ -267,7 +264,6 @@ class DepthCounter:
         self.groups = {}
         self.bins = {}
         self.names = bam.references
-        self.compare_umi = args.mode == "umi"
         lengths = dict(zip(bam.references, bam.lengths))
         for group, override, pattern in [
             ("autosome", args.autosomes, r"(?:chr)?(?:[1-9]|1[0-9]|2[0-2])"),
@@ -291,7 +287,9 @@ class DepthCounter:
             elif (args.autosome_depth if group == "autosome" else args.mt_depth or args.mt_rescue):
                 raise ValueError(f"No contigs matched the group '{GROUPS[group]}'. Check contig names and exclusions.")
         selected = defaultdict(lambda: defaultdict(list))
-        mt_names = {self.names[i] for i, group in self.groups.items() if group == "mt"}
+        mt_ids = {tid for tid, group in self.groups.items() if group == "mt"}
+        self.umi_mt_ids = mt_ids if args.mode == "umi" else set()
+        mt_names = {self.names[tid] for tid in mt_ids}
         for name, start, end in region_intervals(args, lengths, mt_names):
             tid = bam.get_tid(name)
             if tid not in self.groups:
@@ -339,7 +337,7 @@ class DepthCounter:
             # Merge overlapping mates in the counting worker, once per template.
             blocks = merged(blocks) if len(blocks) > 1 else tuple(blocks)
             families[key][tid, blocks] += 1
-            if self.compare_umi and self.groups.get(tid) == "mt":
+            if tid in self.umi_mt_ids:
                 coordinates[key.partition("\t")[0]][tid, blocks] += 1
         for family in families.values():
             hist[sum(family.values())] += 1
@@ -431,11 +429,13 @@ def templates(bam, args, stats, groups, depth):
                     stack.callback(db.close)
                     db.execute("CREATE TABLE mates (id TEXT PRIMARY KEY, sam TEXT) WITHOUT ROWID")
                 db.execute("INSERT INTO mates VALUES (?,?)", (key, read.to_string()))
+
         def leftovers():
             yield from pending.values()
             if db is not None:
                 for (sam,) in db.execute("SELECT sam FROM mates"):
                     yield pysam.AlignedSegment.fromstring(sam, bam.header)
+
         for read in leftovers():
             stats["unmatched_ends"] += 1
             if read.is_read1 == (args.mate == 1):
@@ -539,7 +539,7 @@ def write_buckets(records, buckets, tmp, depth):
         files = [stack.enter_context(p.open("wb")) for p in paths]
         for record in records:
             key, tid, _ = record
-            if depth and depth.compare_umi and depth.groups.get(tid) == "mt":
+            if depth and tid in depth.umi_mt_ids:
                 # The coordinate-only comparator must see all UMIs at this position.
                 key = key.partition("\t")[0]
             i = hash(key) % buckets
@@ -613,6 +613,22 @@ def read_histogram(path):
     return hist
 
 
+def histogram_unit(path, sample):
+    """Use the companion summary only if its counts match the input histogram."""
+    if not path.name.endswith(".hist.tsv"):
+        return None
+    summary = path.with_suffix("").with_suffix(".summary.tsv")
+    try:
+        with summary.open(encoding="utf-8-sig", newline="") as stream:
+            row = next(csv.DictReader(stream, delimiter="\t"), {})
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    counts = {"eligible_now": sample.eligible, "distinct_now": sample.distinct, "singletons": sample.singletons}
+    if row.get("unit") in ("reads", "read pairs") and all(row.get(k) == str(v) for k, v in counts.items()):
+        return row["unit"]
+    return None
+
+
 class Sample:
     def __init__(self, hist, raw, eligible, distinct, depth=None):
         self.hist = hist
@@ -620,13 +636,6 @@ class Sample:
         self.eligible = eligible
         self.distinct = distinct
         self.depth = depth
-
-    def __eq__(self, other):
-        if not isinstance(other, Sample):
-            return NotImplemented
-        # Depth is optional and does not change the library's saturation statistics.
-        return (self.hist, self.raw, self.eligible, self.distinct) == (
-            other.hist, other.raw, other.eligible, other.distinct)
 
     @property
     def saturation(self):
@@ -666,16 +675,16 @@ def load_sample(args, stats, notes):
     eligible = sum(k * v for k, v in freq.items())
     if not eligible:
         raise ValueError(f"No records passed filtering. Check the mode, tags, mate and filters. Counts: {dict(stats)}")
-    units = stats.get("bam_units", eligible)
-    if args.raw_reads is not None and args.raw_reads < units:
-        raise ValueError(f"--raw-reads must be at least the observed count of {units:,} reads or read pairs.")
+    observed = stats.get("bam_units", eligible)
+    if args.raw_reads is not None and args.raw_reads < observed:
+        raise ValueError(f"--raw-reads must be at least the observed count of {observed:,} reads or read pairs.")
     if args.raw_reads is None:
         if args.mode == "hist":
             notes.append("No raw count was supplied. The estimate assumes that all reads or pairs passed filtering.")
         else:
             notes.append("The raw count comes from primary BAM records. For a filtered BAM, supply the original "
                          "count with --raw-reads.")
-    sample = Sample(freq, args.raw_reads or units, eligible, sum(freq.values()), depth)
+    sample = Sample(freq, args.raw_reads or observed, eligible, sum(freq.values()), depth)
     if sample.singletons == sample.eligible:
         notes.append("No duplicates were observed, so library saturation cannot be extrapolated. "
                      "Check the molecule definition and confirm the BAM retains duplicates.")
@@ -835,19 +844,17 @@ def mt_scenario(hist, fraction):
     return bins
 
 
-def first_depth(raw, limit, predict, target):
-    """Smallest whole-library raw count reaching the local depth goal."""
+def target_volume(raw, limit, target, current, predict):
+    """Find the first integer sequencing volume meeting a saturation or depth target."""
     if target is None:
         return "observed", None
-    now = predict(raw)
-    if now >= target or math.isclose(now, target, rel_tol=1e-14):
-        return "already_reached", raw
-    if not now:
+    if current is None:
         return "no_coverage", None
-    maximum = predict(limit)
-    if maximum is None:
+    if current >= target or math.isclose(current, target, rel_tol=1e-14):
+        return "already_reached", raw
+    if predict is None:
         return "insufficient_data", None
-    if maximum < target:
+    if predict(limit) < target:
         return "beyond_limit", None
     lo, hi = raw, limit
     while hi - lo > 1:
@@ -859,6 +866,10 @@ def first_depth(raw, limit, predict, target):
     return "estimated", hi
 
 
+def extra_gb(extra, bases):
+    return extra * bases / 1e9 if extra is not None and bases else None
+
+
 def depth_estimate(args, sample, target, goal, rescue, notes):
     """Apply a local saturation model to the sum of unique molecule-base observations."""
     hist = target.hist
@@ -867,6 +878,7 @@ def depth_estimate(args, sample, target, goal, rescue, notes):
     length = target.length
     added = (bp - unique) * rescue
     adjusted = unique + added
+    current = adjusted / length
     spectrum = mt_scenario(hist, rescue) if rescue else hist
     local = Sample(spectrum, sample.raw, bp, adjusted)
     gain = None
@@ -880,13 +892,13 @@ def depth_estimate(args, sample, target, goal, rescue, notes):
 
     def predict(raw):
         if raw == sample.raw:
-            return adjusted / length
+            return current
         if gain is None:
             return None
         return (adjusted + gain(raw / sample.raw)) / length
 
     limit = math.floor(sample.raw * args.max_fold)
-    status, total = first_depth(sample.raw, limit, predict, goal)
+    status, total = target_volume(sample.raw, limit, goal, current if bp else None, predict if gain else None)
     extra = total - sample.raw if total is not None else None
     if goal and 0 < target.molecules < 100 and not rescue:
         notes.append(f"Only {target.molecules:,} distinct molecules were found for {name}. "
@@ -894,16 +906,16 @@ def depth_estimate(args, sample, target, goal, rescue, notes):
     if total and total > 3 * sample.raw:
         notes.append(f"The target for {name} requires more than three times the current sequencing volume. "
                      "Consider sequencing in stages and reassessing after each stage.")
-    coord = target.coord_bases if sample.depth.compare_umi and target.group == "mt" else None
+    coord = target.coord_bases if sample.depth.umi_mt_ids and target.group == "mt" else None
     return dict(group=target.group, scope=target.scope, references=sample.depth.describe(target),
                 intervals=sum(map(len, target.regions.values())), mode=args.mode, max_fold=args.max_fold,
                 region_bp=length, molecules=target.molecules, template_bp=bp, dedup_bp=unique,
                 strict_depth=unique / length, coord_depth=coord / length if coord is not None else None,
                 umi_recovered_fraction=ratio(unique - coord, bp - coord) if coord is not None else None,
-                rescue_fraction=rescue, added_depth=added / length, effective_depth=adjusted / length,
+                rescue_fraction=rescue, added_depth=added / length, effective_depth=current,
                 local_saturation=1 - adjusted / bp if bp else None,
                 target_depth=goal, status=status, raw_now=sample.raw, total_raw=total, extra_raw=extra,
-                extra_Gb=extra * args.bases_per_unit / 1e9 if extra is not None and args.bases_per_unit else None,
+                extra_Gb=extra_gb(extra, args.bases_per_unit),
                 depth_at_double=predict(2 * sample.raw) if args.max_fold >= 2 else None,
                 expected_depth=predict(total) if total else None, depth_at_limit=predict(limit) if gain else None,
                 half_depth_gain_relative_error=diagnostics.get("half_depth_gain_relative_error"))
@@ -945,7 +957,6 @@ def depth_results(args, sample, notes):
     return rows
 
 
-
 def ratio(numerator, denominator):
     return numerator / denominator if denominator > 0 else None
 
@@ -974,26 +985,18 @@ class Forecast:
                     saturation=1 - distinct / eligible, extra_raw=extra,
                     extra_eligible=eligible - s.eligible, new_distinct=gained,
                     avg_raw_per_new=ratio(extra, gained), marginal_raw_per_new=marginal,
-                    extra_Gb=(extra * self.bases / 1e9 if self.bases else None))
+                    extra_Gb=extra_gb(extra, self.bases))
 
     def solve(self, target):
-        """Find the smallest integer raw depth reaching a target, within the cap."""
+        """Only compute marginal yield once the target volume is known."""
         s = self.sample
-        if target <= s.saturation or math.isclose(target, s.saturation, rel_tol=1e-14):
-            return "already_reached", self.point(s.raw)
-        if self.gain is None:
-            return "insufficient_data", {}
-        if self.point(self.limit)["saturation"] < target:
-            return "beyond_limit", {}
-        lo, hi = s.raw, self.limit
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            if self.point(mid)["saturation"] >= target:
-                hi = mid
-            else:
-                lo = mid
-        return "estimated", self.point(hi)
 
+        def predict(raw):
+            fold = raw / s.raw
+            return 1 - (s.distinct + self.gain(fold)) / (fold * s.eligible)
+
+        status, total = target_volume(s.raw, self.limit, target, s.saturation, predict if self.gain else None)
+        return status, self.point(total) if total is not None else {}
 
     def curve(self, targets):
         """Observed, thinned and extrapolated points, including exact target depths."""
@@ -1010,7 +1013,7 @@ class Forecast:
         if self.gain is None:
             return rows
         depths = {s.raw + round((self.limit - s.raw) * i / 100) for i in range(1, 101)}
-        depths.update(round(s.raw * x) for x in (1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10))
+        depths.update(round(s.raw * x) for x in VOLUME_FOLDS)
         depths.update(p["total_raw"] for p in targets if p.get("total_raw"))
         for raw in sorted(depths):
             if s.raw < raw <= self.limit:
@@ -1018,9 +1021,24 @@ class Forecast:
         return rows
 
 
-LABELS = {"already_reached": "Target met", "estimated": "Estimated",
+LABELS = {"already_reached": "Reached", "estimated": "Estimated",
           "observed": "Observed", "no_coverage": "No coverage",
-          "insufficient_data": "Insufficient data", "beyond_limit": "Beyond forecast range"}
+          "insufficient_data": "Insufficient"}
+
+
+def status_label(row):
+    if row["status"] == "beyond_limit":
+        return f"Over {row['max_fold']:g}×"
+    return LABELS[row["status"]]
+
+
+def joint_depth_text(row, depths):
+    if row["both_extra_raw"] is not None:
+        return number(row["both_extra_raw"])
+    for target in depths:
+        if (target is row or target["group"] == "autosome") and target["status"] == "beyond_limit":
+            return status_label(target)
+    return "Unavailable"
 
 
 def number(value, decimals=0):
@@ -1046,11 +1064,16 @@ def depth_text(value):
     return (f"{value:,.3f}" if value >= 0.01 else f"{value:.4g}") + "×"
 
 
+def unit_titles(unit):
+    passing = {"reads": "read", "read pairs": "pair"}.get(unit, "observation")
+    return f"{unit.capitalize()} per passing {passing}", f"{unit.capitalize()} per new molecule"
+
+
 def terminal(sample, results, curve, unit, notes, depths):
+    passing_title, cost_title = unit_titles(unit)
     print(f"Raw {unit}  {sample.raw:,}   Passed filters  {sample.eligible:,}   Distinct molecules  {sample.distinct:,}")
-    print(f"Pass rate  {sample.eligible / sample.raw:.2%}   Raw {unit} per passing observation  "
-          f"{sample.raw / sample.eligible:.2f}")
-    print(f"Current saturation  {sample.saturation:.2%}   Raw {unit} per new molecule at current depth  "
+    print(f"Pass rate  {sample.eligible / sample.raw:.2%}   {passing_title}  {sample.raw / sample.eligible:.2f}")
+    print(f"Current saturation  {sample.saturation:.2%}   {cost_title}  "
           f"{number(ratio(sample.raw, sample.singletons), 2)}")
     if depths:
         print("\nMean depth after deduplication (including positions with zero coverage)")
@@ -1063,30 +1086,29 @@ def terminal(sample, results, curve, unit, notes, depths):
             print(f"    Coordinate-only depth  {depth_text(r['coord_depth'])}   "
                   f"Fraction recovered with UMIs  {percent(r['umi_recovered_fraction'])}")
         if r["target_depth"]:
-            print(f"    Target  {depth_text(r['target_depth'])}   {LABELS[r['status']]}", end="")
+            print(f"    Target  {depth_text(r['target_depth'])}   {status_label(r)}", end="")
             if r["extra_raw"] is not None:
-                print(f"   Additional {unit}  {r['extra_raw']:,}   Total  {r['total_raw']:,}", end="")
+                print(f"   Additional {unit}  {r['extra_raw']:,}   Total {unit}  {r['total_raw']:,}", end="")
                 if r["extra_Gb"] is not None:
                     print(f"   {r['extra_Gb']:.4g} Gb", end="")
             elif r["status"] == "beyond_limit":
                 print(f"   Depth at forecast limit  {depth_text(r['depth_at_limit'])}", end="")
             print()
         if "both_extra_raw" in r:
-            print(f"    Additional {unit} for both depth targets  {number(r['both_extra_raw'])}")
+            print(f"    Additional {unit} for both depth targets  {joint_depth_text(r, depths)}")
     for row in results:
         status = row["status"]
-        print(f"\nTarget saturation  {row['target']:.2%}   {LABELS[status]}")
+        print(f"\nTarget saturation  {row['target']:.2%}   {status_label(row)}")
         if status == "beyond_limit":
             last = curve[-1]
             print(f"  Forecast limit  {last['fold']:.2f}x   Expected saturation  {last['saturation']:.2%}")
         if row["extra_raw"] is None:
             continue
         gb = f" ({row['extra_Gb']:.4g} Gb)" if row["extra_Gb"] is not None else ""
-        print(f"  Additional {unit}  {row['extra_raw']:,}{gb}   Total  {row['total_raw']:,}"
+        print(f"  Additional {unit}  {row['extra_raw']:,}{gb}   Total {unit}  {row['total_raw']:,}"
               f"   Expected new molecules  {row['new_distinct']:,.1f}")
         if status == "estimated":
-            print(f"  Raw {unit} per new molecule   Average  {number(row['avg_raw_per_new'], 2)}"
-                  f"   Near target  {number(row['marginal_raw_per_new'], 2)}")
+            print(f"  {cost_title}  {number(row['marginal_raw_per_new'], 2)}")
     for note in notes:
         print(f"Note  {note}")
 
@@ -1145,6 +1167,7 @@ def table(labels, rows):
 def depth_report(rows, args):
     if not rows:
         return ""
+    unit = rows[0]["unit"]
     display = []
     extra = []
     selections = []
@@ -1154,7 +1177,7 @@ def depth_report(rows, args):
             group = "autosomes" if r["group"] == "autosome" else "mitochondrial DNA"
             selections.append(f"Selected regions for {group} include {html.escape(r['references'])}")
         display.append([name, number(r["region_bp"]), depth_text(r["effective_depth"]),
-                        depth_text(r["target_depth"]), LABELS[r["status"]], number(r["extra_raw"]),
+                        depth_text(r["target_depth"]), status_label(r), number(r["extra_raw"]),
                         number(r["total_raw"]), number(r["extra_Gb"], 4), depth_text(r["depth_at_limit"])])
         if r["coord_depth"] is not None:
             effect = (f"UMIs recovered {percent(r['umi_recovered_fraction'])} of the coverage removed by coordinates alone."
@@ -1165,12 +1188,12 @@ def depth_report(rows, args):
             scenario = (f"{r['rescue_fraction']*100:g}% mitochondrial rescue"
                         if r["rescue_fraction"] else "strict deduplication")
             if amount is None:
-                extra.append(f"The amount needed to reach both depth targets under {scenario} is unknown.")
+                extra.append(f"Both depth targets under {scenario} · {joint_depth_text(r, rows)}")
             else:
                 extra.append(f"Reaching both depth targets under {scenario} requires "
-                             f"{amount:,} additional {r['unit']}.")
-    body = table(["Reference", "Length (bp)", "Mean depth", "Target depth", "Status", "Additional units",
-                  "Total units", "Additional Gb", f"Depth at {args.max_fold:g}× volume"], display)
+                             f"{amount:,} additional {unit}.")
+    body = table(["Reference", "Length (bp)", "Mean depth", "Target depth", "Status", f"Additional {unit}",
+                  f"Total {unit}", "Additional Gb", f"Depth at {args.max_fold:g}× volume"], display)
     selected = "<p>" + ". ".join(selections) + ".</p>" if selections else ""
     return ('<h2>Sequencing needed for target mean depth</h2>' + selected + body
             + '<p>Each molecule counts once per position. The mean includes positions with zero coverage. '
@@ -1179,32 +1202,33 @@ def depth_report(rows, args):
             + "".join(f"<p><strong>{item}</strong></p>" for item in extra))
 
 
+def yield_cells(row):
+    return [number(row["new_distinct"], 1), number(row["marginal_raw_per_new"], 2)]
+
+
 def report(args, sample, results, curve, unit, notes, stats, depths):
+    passing_title, cost_title = unit_titles(unit)
+    yield_titles = ["Expected new molecules", cost_title]
     overview = table(
-        ["Raw units", "Passed filters", "Pass rate", "Raw units per passing unit",
-         "Distinct molecules", "Saturation", "Raw units per new molecule now"],
+        [f"Raw {unit}", "Passed filters", "Pass rate", passing_title,
+         "Distinct molecules", "Saturation", cost_title],
         [[number(sample.raw), number(sample.eligible), percent(sample.eligible / sample.raw),
           number(sample.raw / sample.eligible, 2), number(sample.distinct), percent(sample.saturation),
           number(ratio(sample.raw, sample.singletons), 2)]])
     plan = table(
-        ["Target", "Status", "Additional units", "Total units", "Additional Gb", "Expected new molecules",
-         "Units per new molecule (average)", "Units per new molecule (near target)"],
-        [[percent(r["target"]), LABELS[r["status"]], number(r.get("extra_raw")), number(r.get("total_raw")),
-          number(r.get("extra_Gb"), 4), number(r.get("new_distinct"), 1), number(r.get("avg_raw_per_new"), 2),
-          number(r.get("marginal_raw_per_new"), 2)] for r in results])
+        ["Target", "Status", f"Additional {unit}", f"Total {unit}", "Additional Gb", *yield_titles],
+        [[percent(r["target"]), status_label(r), number(r["extra_raw"]), number(r["total_raw"]),
+          number(r["extra_Gb"], 4), *yield_cells(r)] for r in results])
     figures = (chart(curve, "saturation", "Library saturation", results)
-               + chart(curve, "marginal_raw_per_new", "Marginal raw units per new molecule", results))
-    budget_sizes = {round(sample.raw * x) for x in (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)}
+               + chart(curve, "marginal_raw_per_new", cost_title, results))
+    budget_sizes = {round(sample.raw * x) for x in VOLUME_FOLDS}
     budget_sizes.add(curve[-1]["total_raw"])
     budgets = table(
-        ["Relative volume", "Additional units", "Expected saturation", "Expected new molecules",
-         "Units per new molecule (average)", "Units per new molecule (marginal)"],
-        [[f"{r['fold']:.2f}×", number(r["extra_raw"]), percent(r["saturation"]),
-          number(r["new_distinct"], 1), number(r["avg_raw_per_new"], 2),
-          number(r["marginal_raw_per_new"], 2)]
+        ["Relative volume", f"Additional {unit}", "Expected saturation", *yield_titles],
+        [[f"{r['fold']:.2f}×", number(r["extra_raw"]), percent(r["saturation"]), *yield_cells(r)]
          for r in curve if r["total_raw"] in budget_sizes and r["source"] != "thinned"])
     tips = "".join(f"<li>{html.escape(n)}</li>" for n in notes)
-    settings = dict(mode=args.mode, tags=",".join(args.tags), model=args.model,
+    settings = dict(mode=args.mode, tags=",".join(args.tags), model=args.model, unit=unit,
                     preseq_terms=args.preseq_terms, max_fold=args.max_fold, mate=args.mate,
                     min_mapq=args.min_mapq, exclude_contig=",".join(args.exclude_contig),
                     library=args.library, raw_reads=args.raw_reads, bases_per_unit=args.bases_per_unit,
@@ -1216,21 +1240,20 @@ def report(args, sample, results, curve, unit, notes, stats, depths):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 body{font:15px/1.65 system-ui,sans-serif;max-width:1190px;margin:2rem auto;
-padding:0 3%;color:#163246;background:#fafcfd}h1,h2,h3{line-height:1.3}h1{font-size:26px;margin:0}
+padding:0 3%;color:#163246;background:#fafcfd}h1,h2,h3{line-height:1.3}h1{font-size:26px;margin:0 0 16px}
 h2{font-size:19px;margin:28px 0 12px}h3{font-size:16px;margin:0 0 8px}
 p,li{color:#496473}table{width:100%;border-collapse:collapse;background:white}
 td,th{text-align:right;white-space:nowrap;padding:10px 12px;font-variant-numeric:tabular-nums}
-th{background:#e7f3f1;color:#145c57;font-size:14px;white-space:normal;line-height:1.35;vertical-align:bottom}
+th{background:#e7f3f1;color:#145c57;font-size:14px;white-space:normal;text-wrap:balance;line-height:1.35;vertical-align:bottom}
 td{border-bottom:1px solid #e0e8ea}
 td:first-child,th:first-child{text-align:left}td:nth-child(3){font-weight:650}tr:hover{background:#f0f6ff}
 .scroll{overflow:auto}figure{margin:0;background:white;padding:16px}svg{width:100%}
 text{font:12px system-ui;fill:#496473}circle:hover{fill:#d0862e}.charts{display:grid;gap:12px;
 grid-template-columns:repeat(auto-fit,minmax(min(410px,100%),1fr))}summary{cursor:pointer}
 </style>""" + f"""
-<title>calcSat {__version__} · {name}</title><main><h1>Library saturation and resequencing estimates</h1>
-<p>calcSat {__version__} · {name} · {args.mode} · {args.model} · Sequencing units are {unit}.</p>
+<title>calcSat · {name}</title><main><h1>Library saturation and resequencing estimates</h1>
 {overview}{depth_report(depths, args)}<h2>Sequencing needed for target saturation</h2>{plan}
-<p>Each new molecule represents a previously unseen molecule or fragment. The average covers all additional sequencing up to the target. The marginal estimate describes the cost of finding one more molecule near that depth. A dash indicates an unavailable or inapplicable value.</p>
+<p>The last column estimates how many {unit} it takes to find one more distinct molecule as saturation approaches the target. A dash indicates an unavailable or inapplicable value.</p>
 <div class="charts">{figures}</div>
 <p>The horizontal axis shows total sequencing volume relative to the current volume. Green shows subsampling, the green dot marks the observed value, and blue shows the forecast. Dashed orange lines mark saturation targets. Hover over a point to see its value.</p>
 <h2>Expected yield at different sequencing volumes</h2>{budgets}
@@ -1270,35 +1293,9 @@ def run(args):
     return results
 
 
-def analyze(args, paths):
-    stats, notes = Counter(), []
-    s = load_sample(args, stats, notes)
-    depths = depth_results(args, s, notes)
-    if depths:
-        for row in depths:
-            row.update(input=args.input.name, unit="read pairs" if stats["read1"] or stats["read2"] else "reads",
-                       depth_model="mixture")
-        write_table(paths["depth.tsv"], depths)
-    with paths["hist.tsv"].open("w", encoding="utf-8") as stream:
-        for k, count in sorted(s.hist.items()):
-            stream.write(f"{k}\t{count}\n")
-    gain = None
-    if 0 < s.singletons < s.eligible:
-        if args.model == "preseq":
-            gain = preseq_model(s, paths["hist.tsv"], args.max_fold, args.preseq_terms)
-        else:
-            gain = mixture_model(s, stats, notes)
-    forecast = Forecast(s, gain, math.floor(s.raw * args.max_fold), args.bases_per_unit)
-    unit = "read pairs" if stats["read1"] or stats["read2"] else "reads"
-    if args.mode == "hist":
-        unit = "reads or read pairs"
-        notes.append("The histogram uses the original counting unit, either single reads or read pairs.")
-    if args.mode == "scrna" and unit == "reads":
-        notes.append("If the BAM retains only one cDNA record per pair, each reported read represents one original pair.")
-    if s.eligible < 0.5 * s.raw:
-        notes.append("Fewer than 50% of observations passed filtering. Check the library mode and filters. "
-                     "The estimated raw sequencing volume is sensitive to the pass rate.")
-    results = []
+def saturation_results(args, forecast, unit, stats, depths):
+    """Keep the same summary columns for reached, estimated and unavailable targets."""
+    s = forecast.sample
     observed = dict(input=args.input.name, mode=args.mode, tags=",".join(args.tags),
                     model=args.model, preseq_terms=args.preseq_terms, unit=unit,
                     raw_now=s.raw, eligible_now=s.eligible, pass_rate=s.eligible / s.raw,
@@ -1306,7 +1303,6 @@ def analyze(args, paths):
                     singletons=s.singletons, saturation_now=s.saturation,
                     raw_per_new_now=ratio(s.raw, s.singletons), max_fold=args.max_fold,
                     half_depth_gain_relative_error=stats.get("half_depth_gain_relative_error"))
-    blank = dict.fromkeys(forecast.point(s.raw))
     for r in depths:
         if not r["rescue_fraction"]:
             label = r["group"] + ("_selected" if r["scope"] == "selected" else "")
@@ -1314,10 +1310,48 @@ def analyze(args, paths):
             if r["target_depth"]:
                 observed[label + "_target_depth"] = r["target_depth"]
                 observed[label + "_depth_extra_raw"] = r["extra_raw"]
+    blank = dict.fromkeys(forecast.point(s.raw))
+    results = []
     for target in args.target:
         status, point = forecast.solve(target)
-        results.append(dict(target=target, status=status, **observed, **{**blank, **point}))
+        results.append(dict(target=target, status=status, **observed, **(point or blank)))
+    return results
+
+
+def analyze(args, paths):
+    stats, notes = Counter(), []
+    s = load_sample(args, stats, notes)
+    if args.mode == "hist":
+        unit = histogram_unit(args.input, s) or "reads or read pairs"
+    else:
+        unit = "read pairs" if stats["read1"] or stats["read2"] else "reads"
+
+    depths = depth_results(args, s, notes)
+    if depths:
+        for row in depths:
+            row.update(input=args.input.name, unit=unit, depth_model="mixture")
+        write_table(paths["depth.tsv"], depths)
+    with paths["hist.tsv"].open("w", encoding="utf-8") as stream:
+        for k, count in sorted(s.hist.items()):
+            stream.write(f"{k}\t{count}\n")
+
+    gain = None
+    if 0 < s.singletons < s.eligible:
+        if args.model == "preseq":
+            gain = preseq_model(s, paths["hist.tsv"], args.max_fold, args.preseq_terms)
+        else:
+            gain = mixture_model(s, stats, notes)
+    forecast = Forecast(s, gain, math.floor(s.raw * args.max_fold), args.bases_per_unit)
+    results = saturation_results(args, forecast, unit, stats, depths)
     curve = forecast.curve(results)
+
+    if unit == "reads or read pairs":
+        notes.append("The histogram uses the original counting unit, either single reads or read pairs.")
+    if args.mode == "scrna" and unit == "reads":
+        notes.append("If the BAM retains only one cDNA record per pair, each reported read represents one original pair.")
+    if s.eligible < 0.5 * s.raw:
+        notes.append("Fewer than 50% of observations passed filtering. Check the library mode and filters. "
+                     "The estimated raw sequencing volume is sensitive to the pass rate.")
     if any(r["status"] == "beyond_limit" for r in results):
         notes.append(f"Expected saturation at {curve[-1]['fold']:.2f}x the current volume is "
                      f"{curve[-1]['saturation']:.2%}. At least one target exceeds the forecast range.")
@@ -1326,6 +1360,7 @@ def analyze(args, paths):
                      "Consider sequencing in stages and reassessing after each stage.")
     for result in results:
         result["saturation_at_limit"] = curve[-1]["saturation"] if gain else None
+
     write_table(paths["summary.tsv"], results)
     write_table(paths["curve.tsv"], curve)
     paths["html"].write_text(report(args, s, results, curve, unit, notes, stats, depths), encoding="utf-8")
