@@ -1,13 +1,11 @@
 # calcSat
 
-calcSat estimates how many additional reads or read pairs you need to reach a target library saturation or mean depth.
+To estimate how many additional reads you need to reach a target library saturation or depth.
 
 ## Installation
 
-Run this command from the project directory with Python 3.6 or later.
-
 ```bash
-python3 -m pip install .
+python3 -m pip install --upgrade calcSat
 ```
 
 ## Usage
