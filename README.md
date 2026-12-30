@@ -16,13 +16,13 @@ Use a BAM file that still contains duplicate reads. By default, `sample.bam` pro
 
 ```bash
 # Target 80% library saturation and save sample.hist.tsv
-calcSat sample.bam --mode fragment -t 4 --target 0.8
+calcSat sample.bam --mode fragment --target 0.8
 
 # Target 100x mean depth for mtDNA
-calcSat sample.bam --mode fragment -t 4 --mt-depth 100
+calcSat sample.bam --mode fragment --mt-depth 100
 
 # Target 30x mean depth for autosomes
-calcSat sample.bam --mode fragment -t 4 --autosome-depth 30
+calcSat sample.bam --mode fragment --autosome-depth 30
 ```
 
 ### hist mode (histogram input)
