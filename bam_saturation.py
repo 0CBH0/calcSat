@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Estimate library saturation, regional molecular depth, and additional sequencing."""
-from __future__ import annotations
 
 import argparse
 import csv
@@ -16,10 +15,8 @@ import tempfile
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable
 
 try:
     from math import sumprod
@@ -30,7 +27,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0"
+__version__ = "1.0.1"
 VERSION_BANNER = f"calcSat {__version__}"
 
 
@@ -549,13 +546,20 @@ def read_histogram(path):
     return hist
 
 
-@dataclass
 class Sample:
-    hist: Counter
-    raw: int
-    eligible: int
-    distinct: int
-    depth: DepthCounter | None = field(default=None, compare=False, repr=False)
+    def __init__(self, hist, raw, eligible, distinct, depth=None):
+        self.hist = hist
+        self.raw = raw
+        self.eligible = eligible
+        self.distinct = distinct
+        self.depth = depth
+
+    def __eq__(self, other):
+        if not isinstance(other, Sample):
+            return NotImplemented
+        # Depth is optional and does not change the library's saturation statistics.
+        return (self.hist, self.raw, self.eligible, self.distinct) == (
+            other.hist, other.raw, other.eligible, other.distinct)
 
     @property
     def saturation(self):
@@ -708,7 +712,7 @@ def preseq_model(sample, hist_path, max_fold, terms=None):
     if terms is not None:
         command.extend(["-x", str(terms)])
     command.append(str(hist_path.resolve()))
-    run = subprocess.run(command, capture_output=True, text=True)
+    run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     if run.returncode:
         raise ValueError(f"preseq extrapolation failed. The histogram was saved. {run.stderr.strip()} "
                          "Try --model mixture.")
@@ -878,12 +882,12 @@ def ratio(numerator, denominator):
     return numerator / denominator if denominator > 0 else None
 
 
-@dataclass
 class Forecast:
-    sample: Sample
-    gain: Callable[[float], float] | None
-    limit: int
-    bases: int | None = None
+    def __init__(self, sample, gain, limit, bases=None):
+        self.sample = sample
+        self.gain = gain
+        self.limit = limit
+        self.bases = bases
 
     def point(self, raw):
         s = self.sample

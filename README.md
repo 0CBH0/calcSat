@@ -4,7 +4,7 @@ calcSat estimates how many additional reads or read pairs you need to reach a ta
 
 ## Installation
 
-Run this command from the project directory.
+Run this command from the project directory with Python 3.6 or later.
 
 ```bash
 python3 -m pip install .
