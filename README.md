@@ -16,6 +16,12 @@ Use a BAM file that still contains duplicate reads.
 # Target 80% library saturation
 calcSat sample.bam --mode fragment --target 0.8 -o sample
 
+# Target 100x mean depth for mtDNA
+calcSat sample.bam --mode fragment --mt-depth 100 -o sample
+
+# Target 30x mean depth for autosomes
+calcSat sample.bam --mode fragment --autosome-depth 30 -o sample
+
 # Show all options
 calcSat -h
 ```

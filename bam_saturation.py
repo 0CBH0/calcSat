@@ -16,6 +16,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 from functools import lru_cache
+from itertools import repeat
 from pathlib import Path
 
 try:
@@ -27,7 +28,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 VERSION_BANNER = f"calcSat {__version__}"
 
 
@@ -87,6 +88,9 @@ def arguments(argv=None):
                         help="Show the calcSat version and exit.")
     parser.add_argument("input", type=Path, help="BAM file or a two-column frequency table for --mode hist.")
     parser.add_argument("-o", "--out", type=Path, help="Output prefix (default: input path with a .saturation suffix).")
+    parser.add_argument("-t", "--threads", type=int, default=1, metavar="N",
+                        help="Use N threads for BAM decompression, then up to N processes for bucket "
+                             "counting (default: 1). No BAM index is needed. Ignored in hist mode.")
     parser.add_argument("--mode", choices=["fragment", "umi", "scrna", "tags", "hist"],
                         required=True, help="Use fragment coordinates, coordinates plus UMI, single-cell RNA "
                                             "tags, custom tags or a histogram.")
@@ -109,8 +113,8 @@ def arguments(argv=None):
                         help="Use the built-in Poisson mixture (default) or external preseq lc_extrap.")
     parser.add_argument("--preseq-terms", type=int, help="Maximum number of terms for preseq (-x).")
     parser.add_argument("--buckets", type=int, default=0,
-                        help="Partition molecules to reduce memory use. Use 0 for automatic selection "
-                             "(default), 1 for in-memory counting or up to 256 partitions.")
+                        help="Use 0 to choose based on BAM size and threads (default), 1 to count in "
+                             "memory without worker processes, or 2-256 for disk-backed partitions.")
     parser.add_argument("--tmp-dir", type=Path, help="Directory for temporary files.")
     depth = parser.add_argument_group("Mean depth after deduplication")
     depth.add_argument("--autosome-depth", "--target-autosome-depth", type=positive_depth,
@@ -141,6 +145,8 @@ def arguments(argv=None):
         parser.error("--mt-rescue requires --mode fragment and cannot be combined with tag-based deduplication.")
     if not 1 < args.max_fold <= 100:
         parser.error("--max-fold must be greater than 1 and at most 100.")
+    if args.threads < 1:
+        parser.error("--threads must be a positive integer.")
     if not 0 <= args.buckets <= 256 or not 0 <= args.min_mapq <= 255:
         parser.error("--buckets must be in the range 0-256 and --min-mapq in the range 0-255.")
     for n in [args.bases_per_unit, args.raw_reads]:
@@ -328,6 +334,8 @@ class DepthCounter:
         families = defaultdict(Counter)
         coordinates = defaultdict(Counter)
         for key, tid, blocks in records:
+            # Merge overlapping mates in the counting worker, once per template.
+            blocks = merged(blocks) if len(blocks) > 1 else tuple(blocks)
             families[key][tid, blocks] += 1
             if self.compare_umi and self.groups.get(tid) == "mt":
                 coordinates[key.partition("\t")[0]][tid, blocks] += 1
@@ -336,6 +344,19 @@ class DepthCounter:
             self.add_family(family)
         for family in coordinates.values():
             self.add_family(family, coordinate_only=True)
+
+    def totals(self):
+        """Return only additive counts, leaving the interval definitions in place."""
+        return {(t.group, t.scope): (t.hist, t.molecules, t.coord_bases)
+                for targets in self.bins.values() for t in targets}
+
+    def merge_totals(self, totals):
+        for targets in self.bins.values():
+            for target in targets:
+                hist, molecules, coord_bases = totals[target.group, target.scope]
+                target.hist.update(hist)
+                target.molecules += molecules
+                target.coord_bases += coord_bases
 
 
 def segments(records):
@@ -425,20 +446,33 @@ def scan_bam(args, stats, buckets):
     except ImportError as exc:
         raise ValueError("BAM input requires pysam. Install it on Linux or in WSL.") from exc
 
-    with pysam.AlignmentFile(str(args.input), "rb") as bam:
-        groups = {g["ID"]: g.get("LB") for g in bam.header.to_dict().get("RG", [])}
-        libraries = set(groups.values()) - {None}
-        if args.library and args.library not in libraries:
-            raise ValueError(f"No read group in the BAM header has LB '{args.library}'.")
-        if not args.library and len(libraries) > 1:
-            raise ValueError("The BAM contains multiple libraries. Use --library to select one LB at a time.")
-        excluded = {bam.get_tid(x) for x in args.exclude_contig}
-        if -1 in excluded:
-            raise ValueError("An --exclude-contig name is missing from the BAM header. Check the reference names.")
-        depth = None if args.no_depth else DepthCounter(args, bam, excluded)
-        pairs = templates(bam, args, stats, groups, depth)
-        records = bam_keys(pairs, args, stats, excluded, depth)
-        return histogram(records, buckets, args.tmp_dir, depth), depth
+    stats["threads"] = args.threads
+    with ExitStack() as stack:
+        with pysam.AlignmentFile(str(args.input), "rb", threads=args.threads) as bam:
+            groups = {g["ID"]: g.get("LB") for g in bam.header.to_dict().get("RG", [])}
+            libraries = set(groups.values()) - {None}
+            if args.library and args.library not in libraries:
+                raise ValueError(f"No read group in the BAM header has LB '{args.library}'.")
+            if not args.library and len(libraries) > 1:
+                raise ValueError("The BAM contains multiple libraries. Use --library to select one LB at a time.")
+            excluded = {bam.get_tid(x) for x in args.exclude_contig}
+            if -1 in excluded:
+                raise ValueError("An --exclude-contig name is missing from the BAM header. Check the reference names.")
+            depth = None if args.no_depth else DepthCounter(args, bam, excluded)
+            pairs = templates(bam, args, stats, groups, depth)
+            records = bam_keys(pairs, args, stats, excluded, depth)
+            if buckets == 1:
+                stats["bucket_workers"] = 1
+                hist = Counter()
+                count_records(records, depth, hist)
+                return hist, depth
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=args.tmp_dir, prefix="calcSat-"))
+            jobs = write_buckets(records, buckets, Path(tmp), depth)
+
+        # Close the BAM and its decompression threads before starting worker processes.
+        workers = min(args.threads, len(jobs))
+        stats["bucket_workers"] = workers
+        return count_buckets(jobs, depth, workers), depth
 
 
 def bam_keys(pairs, args, stats, excluded, depth):
@@ -489,42 +523,73 @@ def bam_keys(pairs, args, stats, excluded, depth):
         tid, blocks = -1, ()
         if depth and read.reference_id in depth.groups:
             tid = read.reference_id
-            aligned = read.get_blocks()
+            blocks = read.get_blocks()
             if mate is not None and not mate.is_qcfail and mate.mapping_quality >= args.min_mapq:
-                aligned.extend(mate.get_blocks())
-            blocks = merged(aligned)
+                blocks.extend(mate.get_blocks())
         yield key, tid, blocks
 
 
-def histogram(records, buckets, tmp_dir, depth):
-    """Keep whole families together. Hash only routes records, never identifies them."""
+def write_buckets(records, buckets, tmp, depth):
+    """Route whole families in one process so hash seeds cannot split a molecule."""
+    paths = [tmp / str(i) for i in range(buckets)]
+    sizes = [0] * buckets
+    with ExitStack() as stack:
+        files = [stack.enter_context(p.open("wb")) for p in paths]
+        for record in records:
+            key, tid, _ = record
+            if depth and depth.compare_umi and depth.groups.get(tid) == "mt":
+                # The coordinate-only comparator must see all UMIs at this position.
+                key = key.partition("\t")[0]
+            i = hash(key) % buckets
+            marshal.dump(record, files[i])
+            sizes[i] += 1
+    return [(path, size) for path, size in zip(paths, sizes) if size]
+
+
+def count_records(records, depth, hist):
+    if depth and depth.groups:
+        depth.count_bucket(records, hist)
+    else:
+        hist.update(Counter(key for key, _, _ in records).values())
+
+
+def count_batch(batch, depth):
+    """Read one bucket at a time and return its batch's combined counts."""
     hist = Counter()
+    for path, size in batch:
+        with path.open("rb") as stream:
+            count_records((marshal.load(stream) for _ in range(size)), depth, hist)
+        path.unlink()
+    return hist, depth.totals() if depth else None
 
-    def consume(bucket):
-        if depth and depth.groups:
-            depth.count_bucket(bucket, hist)
-        else:
-            hist.update(Counter(key for key, _, _ in bucket).values())
 
-    if buckets == 1:
-        consume(records)
-        return hist
-    with tempfile.TemporaryDirectory(dir=tmp_dir, prefix="calcSat-") as tmp:
-        paths = [Path(tmp) / str(i) for i in range(buckets)]
-        sizes = [0] * buckets
-        with ExitStack() as stack:
-            files = [stack.enter_context(p.open("wb")) for p in paths]
-            for record in records:
-                key, tid, _ = record
-                if depth and depth.compare_umi and depth.groups.get(tid) == "mt":
-                    key = key.partition("\t")[0]
-                i = hash(key) % buckets
-                marshal.dump(record, files[i])
-                sizes[i] += 1
-        for path, size in zip(paths, sizes):
-            with path.open("rb") as stream:
-                consume(marshal.load(stream) for _ in range(size))
-            path.unlink()
+def count_buckets(jobs, depth, workers):
+    if workers <= 1:
+        return count_batch(jobs, depth)[0]
+
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+
+    # Allocate large buckets first. Send the region definitions only once per batch.
+    batches = [[] for _ in range(workers)]
+    loads = [0] * workers
+    for path, size in sorted(jobs, key=lambda job: job[1], reverse=True):
+        i = min(range(workers), key=loads.__getitem__)
+        batches[i].append((path, size))
+        loads[i] += size
+    try:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            # Keep the parent depth counters empty until all batches have been sent.
+            results = list(pool.map(count_batch, batches, repeat(depth)))
+    except BrokenProcessPool as exc:
+        raise ValueError("A bucket worker exited unexpectedly. Check available memory, "
+                         "reduce --threads or increase --buckets.") from exc
+
+    hist = Counter()
+    for counts, totals in results:
+        hist.update(counts)
+        if depth:
+            depth.merge_totals(totals)
     return hist
 
 
@@ -576,7 +641,8 @@ def load_sample(args, stats, notes):
         freq = read_histogram(args.input)
     else:
         chunk_size = 200_000_000 if args.no_depth else 40_000_000
-        bucket_count = args.buckets or min(256, 1 + args.input.stat().st_size // chunk_size)
+        # More, smaller buckets limit the memory held by concurrent workers.
+        bucket_count = args.buckets or min(256, args.threads * (1 + args.input.stat().st_size // chunk_size))
         stats["buckets"] = bucket_count
         freq, depth = scan_bam(args, stats, bucket_count)
         if stats["unmatched_ends"]:
