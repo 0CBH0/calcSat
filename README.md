@@ -12,10 +12,10 @@ python3 -m pip install --upgrade calcSat
 
 ### fragment mode (BAM input)
 
-Use a BAM file that still contains duplicate reads. By default, `sample.bam` produces `sample.html` and `sample.*.tsv` in the same directory. Use `-o` to change the prefix.
+Use a BAM file that retains duplicate reads. By default, calcSat writes `sample.html` and `sample.*.tsv` to the same directory as `sample.bam`. Use `-o` to change the output prefix and `-t` to set the number of threads.
 
 ```bash
-# Target 80% library saturation and save sample.hist.tsv
+# Target 80% library saturation
 calcSat sample.bam --mode fragment --target 0.8
 
 # Target 100x mean depth for mtDNA

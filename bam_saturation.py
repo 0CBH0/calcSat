@@ -29,7 +29,7 @@ except ImportError:  # Python before 3.12
         return sum(map(mul, a, b))
 
 
-__version__ = "1.1.1"
+__version__ = "1.1.3"
 VERSION_BANNER = f"calcSat {__version__}"
 AUTO_FOLD_STEP = 5
 VOLUME_FOLDS = (1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10)
@@ -48,7 +48,7 @@ class CalcSatParser(argparse.ArgumentParser):
         """Build a copyable command from the parsed, non-default settings."""
         source = args.input.as_posix()
         parts = ["calcSat", "./" + source if source.startswith("-") else source, "--mode", args.mode]
-        short_flags = {"out": "-o", "threads": "-t"}
+        short_flags = {"out": "-o", "threads": "-t", "quiet": "-q"}
         for name, value in vars(args).items():
             if name in ("input", "mode") or value == defaults.get(name, self.get_default(name)):
                 continue
@@ -117,6 +117,8 @@ def arguments(argv=None):
     parser.add_argument("-t", "--threads", type=int, default=1, metavar="N",
                         help="Use N threads for BAM decompression, then up to N processes for bucket "
                              "counting (default: 1). No BAM index is needed. Ignored in hist mode.")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="Suppress analysis output on stdout. Errors still go to stderr.")
     parser.add_argument("--mode", choices=["fragment", "umi", "scrna", "tags", "hist"],
                         required=True, help="Use fragment coordinates, coordinates plus UMI, single-cell RNA "
                                             "tags, custom tags or a histogram.")
@@ -1339,9 +1341,10 @@ def run(args):
         for suffix, path in outputs.items():
             if staged[suffix].is_file():
                 staged[suffix].replace(path)
-                if suffix == "depth.tsv":
+                if suffix == "depth.tsv" and not args.quiet:
                     print(f"Depth table  {path}")
-    print(f"Report  {outputs['html']}")
+    if not args.quiet:
+        print(f"Report  {outputs['html']}")
     return results
 
 
@@ -1421,7 +1424,8 @@ def analyze(args, paths):
         forecast.limit = s.raw * args.max_fold
         for row in rows:
             row["max_fold"] = args.max_fold
-        print(f"Automatic forecast limit  {args.max_fold:g}×")
+        if not args.quiet:
+            print(f"Automatic forecast limit  {args.max_fold:g}×")
     for row, predict in zip(depths, predictors):
         row.update(input=args.input.name, unit=unit, depth_model="mixture")
         if predict:
@@ -1449,7 +1453,8 @@ def analyze(args, paths):
     write_table(paths["summary.tsv"], results)
     write_table(paths["curve.tsv"], curve)
     paths["html"].write_text(report(args, s, results, curve, unit, notes, stats, depths), encoding="utf-8")
-    terminal(s, results, curve, unit, notes, depths)
+    if not args.quiet:
+        terminal(s, results, curve, unit, notes, depths)
     return results
 
 
